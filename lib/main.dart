@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:audioplayers/audioplayers.dart';
 
-const String TARGET_URL = 'https://surfer-winner-daybed.ngrok-free.dev';
+// 用户指定的新默认链接（Cloudflare 隧道）
+const String TARGET_URL = 'https://herb-postposted-salem-drain.trycloudflare.com';
 const Map<String, String> NGROK_HEADERS = {
   'ngrok-skip-browser-warning': 'true',
   'User-Agent':
@@ -12,13 +16,11 @@ const Map<String, String> NGROK_HEADERS = {
       'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
 };
 
-// 给页面内所有 fetch / XHR 子请求统一补上 ngrok 放行头
+// 给页面内所有 fetch / XHR 子请求统一补上放行头（Cloudflare 隧道无害，保留兼容）
 const String FETCH_PATCH = """
 (function() {
   if (window.__ngrokPatched) return;
   window.__ngrokPatched = true;
-
-  // 1) 补丁 fetch
   var origFetch = window.fetch;
   window.fetch = function(input, init) {
     init = init || {};
@@ -34,8 +36,6 @@ const String FETCH_PATCH = """
     } catch (e) {}
     return origFetch.call(this, input, init);
   };
-
-  // 2) 补丁 XMLHttpRequest
   var origOpen = XMLHttpRequest.prototype.open;
   var origSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function() {
@@ -51,17 +51,129 @@ const String FETCH_PATCH = """
     } catch (e) {}
     return origSend.apply(this, arguments);
   };
+  window.flutterNotify = function(payload) {
+    try { window.YzNotify.postMessage(payload); } catch (e) {}
+  };
 })();
 """;
 
-// 每 3 秒探测一次；连续 N 次仍没好友就放弃，避免“真没好友”时无限刷新
+// 前端提醒注入：轮询服务端通知事件，弹 App 内顶部横幅 + 回调 Flutter 弹系统通知
+const String NOTIFY_PATCH = """
+(function() {
+  if (window.__yzNotifyPatched) return;
+  window.__yzNotifyPatched = true;
+  var KEY = 'yz_notify_ios_since';
+  var since = 0;
+  try { since = parseInt(localStorage.getItem(KEY) || '0', 10) || 0; } catch (e) {}
+
+  function banner(title, body) {
+    try {
+      var box = document.getElementById('__yz_ios_banner');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = '__yz_ios_banner';
+        box.style.cssText = 'position:fixed;top:6px;left:8px;right:8px;z-index:2147483647;' +
+          'background:#1e2436;color:#fff;border:1px solid #3b4565;border-radius:14px;' +
+          'padding:12px 16px;font:14px system-ui;box-shadow:0 8px 24px rgba(0,0,0,.45);';
+        box.onclick = function() { box.style.display = 'none'; };
+        (document.body || document.documentElement).appendChild(box);
+      }
+      box.innerHTML = '<b style="font-size:15px">' + title + '</b><br>' +
+        '<span style="color:#c7d2fe">' + body + '</span>';
+      box.style.display = 'block';
+      clearTimeout(window.__yzBannerTimer);
+      window.__yzBannerTimer = setTimeout(function() { box.style.display = 'none'; }, 7000);
+    } catch (e) {}
+  }
+
+  setInterval(async function() {
+    var me = '';
+    try { me = localStorage.getItem('yz_id') || ''; } catch (e) {}
+    if (!me) return;
+    try {
+      var r = await fetch('/api/notify/poll?me=' + encodeURIComponent(me) + '&since=' + since,
+        { cache: 'no-store' });
+      var d = await r.json();
+      (d.events || []).forEach(function(e) {
+        var seq = parseInt(e.seq || '0', 10);
+        if (seq <= since) return;
+        since = seq;
+        try { localStorage.setItem(KEY, String(since)); } catch (_) {}
+        var name = e.from_name || e.from || '好友';
+        var isCall = e.type === 'call';
+        var title = isCall ? ('来电 · ' + name) : (name + ' 发来消息');
+        var body = isCall
+          ? ((e.video ? '视频' : '语音') + '来电，点击进入 YzChat')
+          : String(e.text || '').slice(0, 120);
+        banner(title, body);
+        try {
+          window.flutterNotify(JSON.stringify({ t: title, b: body, call: isCall }));
+        } catch (_) {}
+      });
+    } catch (e) {}
+  }, 3000);
+})();
+""";
+
 const int MAX_RELOAD = 12;
+
+final FlutterLocalNotificationsPlugin _notifications = FlutterLocalNotificationsPlugin();
+final AudioPlayer _keepAlivePlayer = AudioPlayer();
+
+/// iOS 静音音频保活：播放一段无声循环音频，让系统在后台不冻结 WebView 的轮询定时器。
+/// 这是 iOS 上不依赖 APNs 推送时，最接近安卓前台服务常驻的做法。
+Future<void> _startKeepAliveAudio() async {
+  try {
+    await _keepAlivePlayer.setVolume(0.0);
+    await _keepAlivePlayer.setReleaseMode(ReleaseMode.loop);
+    await _keepAlivePlayer.play(AssetSource('silence.wav'));
+  } catch (e) {
+    // 音频资源缺失不应影响主功能
+  }
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  _startKeepAliveAudio();
+
+  // iOS 本地通知初始化并申请权限（锁屏/后台横幅的关键）
+  const iosInit = DarwinInitializationSettings(
+    requestAlertPermission: true,
+    requestBadgePermission: true,
+    requestSoundPermission: true,
+  );
+  await _notifications.initialize(
+    InitializationSettings(iOS: iosInit),
+    onDidReceiveNotificationResponse: (details) {
+      // 点通知回调预留
+    },
+  );
+  try {
+    await _notifications
+        .resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()
+        ?.requestPermissions(alert: true, badge: true, sound: true);
+  } catch (e) {}
+
   await Permission.microphone.request();
   await Permission.camera.request();
   runApp(const MyApp());
+}
+
+Future<void> showSystemNotification(String title, String body, bool isCall) async {
+  try {
+    const iosDetails = DarwinNotificationDetails(
+      presentAlert: true,
+      presentBadge: true,
+      presentSound: true,
+    );
+    await _notifications.show(
+      DateTime.now().millisecondsSinceEpoch ~/ 1000 % 100000,
+      title,
+      body,
+      const NotificationDetails(iOS: iosDetails),
+      payload: isCall ? 'call' : 'message',
+    );
+  } catch (e) {}
 }
 
 class MyApp extends StatelessWidget {
@@ -88,14 +200,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
   InAppWebViewController? _controller;
   Timer? _probeTimer;
 
-  bool _friendListReady = false; // 好友列表已渲染出来，永久停止检测
-  int _reloadCount = 0;          // 已自动重新加载的次数
+  bool _friendListReady = false;
+  int _reloadCount = 0;
 
   @override
   void initState() {
     super.initState();
-    // 周期探测：登录是 SPA 内完成的、不会再触发 onLoadStop，
-    // 所以用 repeating Timer 比“onLoadStop 后只查一次”更稳。
     _probeTimer = Timer.periodic(const Duration(seconds: 3), (_) => _probe());
   }
 
@@ -105,7 +215,6 @@ class _BrowserScreenState extends State<BrowserScreen> {
     super.dispose();
   }
 
-  /// 每 3 秒执行：登录了吗？好友渲染出来了吗？没出来就重新加载（带 ngrok 头）。
   Future<void> _probe() async {
     if (_controller == null || !mounted) return;
     if (_friendListReady) return;
@@ -117,7 +226,6 @@ class _BrowserScreenState extends State<BrowserScreen> {
         (function() {
           try {
             var lv = document.getElementById('loginView');
-            // 登录页 CSS 默认 flex；登录成功后被设成 none
             var logged = lv && getComputedStyle(lv).display === 'none';
             if (!logged) return 'WAIT_LOGIN';
             var cards = document.querySelectorAll('#friendsGrid .device-card').length;
@@ -137,30 +245,25 @@ class _BrowserScreenState extends State<BrowserScreen> {
         status = 'WAIT_LOGIN';
       }
     } catch (e) {
-      return; // JS 还没就绪，下一轮再看
+      return;
     }
 
     if (status == 'READY') {
-      // 好友刷出来了 → 标记完成，停掉定时器，不再有任何自动刷新
       _friendListReady = true;
       _probeTimer?.cancel();
       return;
     }
 
     if (status == 'NOT_READY') {
-      // 已登录但好友没渲染出来：还没到上限就重新加载主文档（带 ngrok 头）
       if (_reloadCount < MAX_RELOAD) {
         _reloadCount++;
         _reloadWithHeaders();
       } else {
-        // 达到上限仍没有好友：要么真的没好友，要么环境问题 reload 也救不了，停手
         _probeTimer?.cancel();
       }
     }
-    // WAIT_LOGIN：用户还在登录页，什么都不做，不打断输入
   }
 
-  /// 用带 ngrok 头的 URLRequest 重新加载（不要用 reload()，那样不带放行头）
   void _reloadWithHeaders() {
     _controller?.loadUrl(
       urlRequest: URLRequest(url: Uri.parse(TARGET_URL), headers: NGROK_HEADERS),
@@ -185,6 +288,11 @@ class _BrowserScreenState extends State<BrowserScreen> {
                   injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
                   source: FETCH_PATCH,
                 ),
+                UserScript(
+                  groupName: 'yznotify',
+                  injectionTime: UserScriptInjectionTime.AT_DOCUMENT_END,
+                  source: NOTIFY_PATCH,
+                ),
               ]),
               initialOptions: InAppWebViewGroupOptions(
                 crossPlatform: InAppWebViewOptions(
@@ -195,6 +303,21 @@ class _BrowserScreenState extends State<BrowserScreen> {
                   allowsInlineMediaPlayback: true,
                 ),
               ),
+              javascriptChannels: <JavaScriptChannel>{
+                JavaScriptChannel(
+                  name: 'YzNotify',
+                  onMessageReceived: (JavaScriptMessage msg) async {
+                    try {
+                      final data = jsonDecode(msg.message) as Map<String, dynamic>;
+                      await showSystemNotification(
+                        (data['t'] ?? 'YzChat').toString(),
+                        (data['b'] ?? '').toString(),
+                        data['call'] == true,
+                      );
+                    } catch (e) {}
+                  },
+                ),
+              },
               onWebViewCreated: (controller) {
                 _controller = controller;
               },
