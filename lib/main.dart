@@ -142,12 +142,7 @@ Future<void> main() async {
     requestBadgePermission: true,
     requestSoundPermission: true,
   );
-  await _notifications.initialize(
-    InitializationSettings(iOS: iosInit),
-    onDidReceiveNotificationResponse: (details) {
-      // 点通知回调预留
-    },
-  );
+  await _notifications.initialize(InitializationSettings(iOS: iosInit));
   try {
     await _notifications
         .resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()
