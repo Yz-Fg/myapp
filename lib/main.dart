@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:io' show HttpClient, ContentType;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -119,6 +121,61 @@ const int MAX_RELOAD = 12;
 final FlutterLocalNotificationsPlugin _notifications = FlutterLocalNotificationsPlugin();
 final AudioPlayer _keepAlivePlayer = AudioPlayer();
 
+// ===== APNs 远程推送：从原生拿到 device token 并注册到服务端 =====
+const MethodChannel _apnsChannel = MethodChannel('com.yzchat/apns');
+String? _apnsToken;
+
+Future<void> _initApns() async {
+  try {
+    _apnsChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onToken') {
+        final t = (call.arguments as String? ?? '').trim();
+        if (t.isNotEmpty) {
+          _apnsToken = t;
+          await _registerApnsToken(t);
+        }
+      }
+    });
+    final t = (await _apnsChannel.invokeMethod<String>('getToken') ?? '').trim();
+    if (t.isNotEmpty) {
+      _apnsToken = t;
+      await _registerApnsToken(t);
+    }
+  } catch (_) {}
+}
+
+/// 把 device token 上报服务端：me 存在 WebView localStorage 的 yz_id。
+/// 登录完成前拿不到 me，这里做带重试的轮询，最多尝试 30 次（约 90 秒）。
+Future<void> _registerApnsToken(String token) async {
+  for (int i = 0; i < 30; i++) {
+    String me = '';
+    try {
+      final v = await _controllerForApns?.evaluateJavascript(
+        source: "(function(){try{return localStorage.getItem('yz_id')||'';}catch(e){return '';}})()",
+      );
+      me = (v ?? '').toString().trim();
+    } catch (_) {}
+    if (me.isNotEmpty) {
+      try {
+        final client = HttpClient();
+        final req = await client.postUrl(Uri.parse('$TARGET_URL/api/apns/register'));
+        req.headers.set('Content-Type', 'application/json');
+        req.add(utf8.encode(jsonEncode({'me': me, 'token': token})));
+        final resp = await req.close();
+        await resp.drain<void>();
+        client.close();
+        return; // 注册成功
+      } catch (_) {
+        // 网络失败，稍后重试
+      }
+    }
+    await Future.delayed(const Duration(seconds: 3));
+  }
+}
+
+/// 当前 WebView 控制器引用（供 APNs 注册读取 yz_id）
+InAppWebViewController? _controllerForApns;
+
 /// iOS 静音音频保活：播放一段无声循环音频，让系统在后台不冻结 WebView 的轮询定时器。
 /// 这是 iOS 上不依赖 APNs 推送时，最接近安卓前台服务常驻的做法。
 Future<void> _startKeepAliveAudio() async {
@@ -150,6 +207,7 @@ Future<void> main() async {
 
   await Permission.microphone.request();
   await Permission.camera.request();
+  _initApns();
   runApp(const MyApp());
 }
 
@@ -245,6 +303,10 @@ class _BrowserScreenState extends State<BrowserScreen> {
     if (status == 'READY') {
       _friendListReady = true;
       _probeTimer?.cancel();
+      // 已登录：此时 localStorage 里一定有 yz_id，立刻把 APNs token 注册到服务端
+      if (_apnsToken != null && _apnsToken!.isNotEmpty) {
+        _registerApnsToken(_apnsToken!);
+      }
       return;
     }
 
@@ -299,6 +361,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
               ),
               onWebViewCreated: (controller) {
                 _controller = controller;
+                _controllerForApns = controller;
                 controller.addJavaScriptHandler(
                   handlerName: 'YzNotify',
                   callback: (args) async {
