@@ -1,4 +1,4 @@
-﻿name: flutter-ios-build
+name: flutter-ios-build
 on:
   push:
     branches: [ main ]
@@ -10,6 +10,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-java@v4
         with:
@@ -24,7 +26,6 @@ jobs:
       - name: Show environment
         run: |
           flutter --version
-          which pod || echo "cocoapods not found"
           pod --version || true
 
       - name: Update CocoaPods repos
@@ -33,10 +34,71 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Build iOS (unsigned)
+      # ============ 签名判定：四个 secrets 齐全则签真机包，否则降级为未签名 ============
+      - name: Decide signing mode
+        id: sign
+        env:
+          CERT_P12: ${{ secrets.APNS_CERT_P12 }}
+          CERT_PASS: ${{ secrets.APNS_CERT_PASSWORD }}
+          PROV_PROF: ${{ secrets.APNS_PROVISIONING_PROFILE }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$CERT_P12" ] && [ -n "$CERT_PASS" ] && [ -n "$PROV_PROF" ] && [ -n "$TEAM_ID" ]; then
+            echo "enabled=true" >> $GITHUB_OUTPUT
+            echo "Signing mode: DISTRIBUTION (APNs enabled)"
+          else
+            echo "enabled=false" >> $GITHUB_OUTPUT
+            echo "Signing mode: UNSIGNED (no APNs secrets configured)"
+          fi
+
+      - name: Import signing certificate
+        if: steps.sign.outputs.enabled == 'true'
+        env:
+          CERT_P12: ${{ secrets.APNS_CERT_P12 }}
+          CERT_PASS: ${{ secrets.APNS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN=$RUNNER_TEMP/yz_signing.keychain-db
+          security create-keychain -p "yzchat123" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "yzchat123" "$KEYCHAIN"
+          echo "$CERT_P12" | base64 --decode > $RUNNER_TEMP/cert.p12
+          security import $RUNNER_TEMP/cert.p12 -k "$KEYCHAIN" -P "$CERT_PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "yzchat123" "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+
+      - name: Install provisioning profile
+        if: steps.sign.outputs.enabled == 'true'
+        env:
+          PROV_PROF: ${{ secrets.APNS_PROVISIONING_PROFILE }}
+        run: |
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROV_PROF" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/yzchat.mobileprovision"
+
+      - name: Inject Bundle ID from secret
+        if: steps.sign.outputs.enabled == 'true'
+        env:
+          BUNDLE_ID: ${{ secrets.APPLE_BUNDLE_ID }}
+        run: |
+          if [ -n "$BUNDLE_ID" ]; then
+            sed -i '' "s/com.example.myapp/$BUNDLE_ID/g" ios/Runner.xcodeproj/project.pbxproj
+            echo "Bundle ID set to $BUNDLE_ID"
+          fi
+
+      - name: Build iOS (signed, APNs enabled)
+        if: steps.sign.outputs.enabled == 'true'
+        run: |
+          flutter build ipa --release \
+            --export-options-plist=ios/ExportOptions.plist \
+            -v
+          IPA=$(find build/ios/ipa -name "*.ipa" | head -n 1)
+          echo "Signed IPA: $IPA"
+
+      - name: Build iOS (unsigned fallback)
+        if: steps.sign.outputs.enabled != 'true'
         run: flutter build ios --release --no-codesign --verbose
 
-      - name: Package IPA
+      - name: Package IPA (unsigned)
+        if: steps.sign.outputs.enabled != 'true'
         run: |
           set -e
           APP_DIR=$(find build/ios -type d -name "Runner.app" | head -n 1)
@@ -47,7 +109,16 @@ jobs:
           zip -qry Runner-unsigned.ipa Payload
           ls -lh Runner-unsigned.ipa
 
-      - name: Upload artifact
+      - name: Upload signed IPA
+        if: steps.sign.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: myapp-ios-signed-apns
+          path: build/ios/ipa/*.ipa
+          if-no-files-found: error
+
+      - name: Upload unsigned IPA
+        if: steps.sign.outputs.enabled != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: myapp-ios-unsigned
@@ -59,6 +130,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
-          path: |
-            /Users/runner/work/myapp/myapp/build/logs
+          path: /Users/runner/work/myapp/myapp/build/logs
           if-no-files-found: ignore
