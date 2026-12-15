@@ -51,9 +51,6 @@ const String FETCH_PATCH = """
     } catch (e) {}
     return origSend.apply(this, arguments);
   };
-  window.flutterNotify = function(payload) {
-    try { window.YzNotify.postMessage(payload); } catch (e) {}
-  };
 })();
 """;
 
@@ -107,7 +104,9 @@ const String NOTIFY_PATCH = """
           : String(e.text || '').slice(0, 120);
         banner(title, body);
         try {
-          window.flutterNotify(JSON.stringify({ t: title, b: body, call: isCall }));
+          window.callHandler('YzNotify', {
+            t: title, b: body, call: isCall
+          });
         } catch (_) {}
       });
     } catch (e) {}
@@ -298,23 +297,28 @@ class _BrowserScreenState extends State<BrowserScreen> {
                   allowsInlineMediaPlayback: true,
                 ),
               ),
-              javascriptChannels: <JavaScriptChannel>{
-                JavaScriptChannel(
-                  name: 'YzNotify',
-                  onMessageReceived: (JavaScriptMessage msg) async {
+              onWebViewCreated: (controller) {
+                _controller = controller;
+                controller.addJavaScriptHandler(
+                  handlerName: 'YzNotify',
+                  callback: (args) async {
                     try {
-                      final data = jsonDecode(msg.message) as Map<String, dynamic>;
+                      final data = args.isNotEmpty ? args[0] : null;
+                      if (data == null) return;
+                      final Map<String, dynamic> m;
+                      if (data is String) {
+                        m = jsonDecode(data) as Map<String, dynamic>;
+                      } else {
+                        m = Map<String, dynamic>.from(data as Map);
+                      }
                       await showSystemNotification(
-                        (data['t'] ?? 'YzChat').toString(),
-                        (data['b'] ?? '').toString(),
-                        data['call'] == true,
+                        (m['t'] ?? 'YzChat').toString(),
+                        (m['b'] ?? '').toString(),
+                        m['call'] == true,
                       );
                     } catch (e) {}
                   },
-                ),
-              },
-              onWebViewCreated: (controller) {
-                _controller = controller;
+                );
               },
               onLoadStart: (controller, url) {
                 if (mounted) setState(() => _loading = true);
