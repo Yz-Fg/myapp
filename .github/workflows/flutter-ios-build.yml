@@ -84,6 +84,14 @@ jobs:
             echo "Bundle ID set to $BUNDLE_ID"
           fi
 
+      - name: Inject Team ID into ExportOptions
+        if: steps.sign.outputs.enabled == 'true'
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          sed -i '' "s/REPLACE_WITH_TEAM_ID/$TEAM_ID/g" ios/ExportOptions.plist
+          cat ios/ExportOptions.plist
+
       - name: Build iOS (signed, APNs enabled)
         if: steps.sign.outputs.enabled == 'true'
         run: |
